@@ -58,6 +58,8 @@ jobs:
       - name: Run Retry unit tests
         shell: pwsh
         working-directory: goose-src
+        env:
+          CARGO_TARGET_DIR: C:/g-t
         run: |
           cargo test -p oi-kit-provider-types retry::tests
           if ($LASTEXITCODE -ne 0) { throw "oi-kit-provider-types retry tests failed" }
@@ -68,7 +70,18 @@ jobs:
       - name: Build Goose backend for Windows
         shell: pwsh
         working-directory: goose-src
+        # Put these on the exact step invoking Cargo/CMake, not only at job scope.
+        env:
+          CARGO_TARGET_DIR: C:/g-t
+          CMAKE_GENERATOR: Ninja
+          CMAKE_BUILD_PARALLEL_LEVEL: "4"
         run: |
+          Write-Host "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR"
+          Write-Host "CMAKE_GENERATOR=$env:CMAKE_GENERATOR"
+          Write-Host "CMAKE_BUILD_PARALLEL_LEVEL=$env:CMAKE_BUILD_PARALLEL_LEVEL"
+          ninja --version
+          if ($LASTEXITCODE -ne 0) { throw "Ninja is not available" }
+
           cargo build --release --target x86_64-pc-windows-msvc -p goose-cli --bin goose
           if ($LASTEXITCODE -ne 0) { throw "Goose Windows backend build failed" }
 
@@ -92,6 +105,8 @@ jobs:
       - name: Prepare desktop backend files
         shell: pwsh
         working-directory: goose-src
+        env:
+          CARGO_TARGET_DIR: C:/g-t
         run: |
           $destination = Join-Path (Get-Location) "ui/desktop/src/bin"
           if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
