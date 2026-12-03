@@ -1,0 +1,878 @@
+diff --git a/crates/oi-kit-providers/src/openrouter.rs b/crates/oi-kit-providers/src/openrouter.rs
+--- a/crates/oi-kit-providers/src/openrouter.rs
++++ b/crates/oi-kit-providers/src/openrouter.rs
+@@ -1,9 +1,11 @@
+ use crate::images::ImageFormat;
+ use anyhow::Result;
+ use async_trait::async_trait;
++use futures::{stream, StreamExt};
+ use serde_json::{json, Value};
+ use std::collections::{HashMap, HashSet};
+ use std::ops::Range;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+@@ -19,13 +21,17 @@
+ use crate::formats::openai::create_request;
+ use crate::http_status::read_json_response;
+ use crate::model::ModelConfig;
+-use crate::openai_compatible::{handle_status, stream_openai_compat};
++use crate::openai_compatible::{handle_status, stream_openai_compat_with_output_observer};
+ use crate::openrouter_format;
+ use crate::request_log::{start_log, LoggerHandleExt};
+-use crate::retry::ProviderRetry;
++use crate::retry::{should_retry, RetryConfig};
+ use rmcp::model::Tool;
+ 
+ pub const OPENROUTER_PROVIDER_NAME: &str = "openrouter";
++const OPENROUTER_DEFAULT_MAX_RETRIES: usize = 10;
++const OPENROUTER_DEFAULT_RETRY_INITIAL_DELAY_MS: u64 = 5_000;
++const OPENROUTER_DEFAULT_RETRY_INCREMENT_MS: u64 = 5_000;
++const OPENROUTER_DEFAULT_RETRY_MAX_DELAY_MS: u64 = 50_000;
+ const OPENROUTER_PARAMETERS_CONFIG_KEY: &str = "OPENROUTER_PARAMETERS";
+ pub const OPENROUTER_DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5.5";
+ pub const OPENROUTER_DECISION_DEFAULT_MODEL: &str = "typesafe/jev-1.13";
+@@ -72,6 +78,8 @@
+     session_id_provider: Option<OpenRouterSessionIdProvider>,
+     #[serde(skip)]
+     cached_models: tokio::sync::Mutex<Option<CachedModels>>,
++    #[serde(skip)]
++    retry_config: RetryConfig,
+ }
+ 
+ impl OpenRouterProvider {
+@@ -87,7 +95,50 @@
+             configured_parameters,
+             session_id_provider,
+             cached_models: tokio::sync::Mutex::new(None),
+-        }
++            retry_config: Self::load_retry_config(|_| None),
++        }
++    }
++
++    /// Load OpenRouter-specific retry settings from Goose configuration.
++    /// Values are milliseconds except `OPENROUTER_MAX_RETRIES`.
++    pub fn load_retry_config(get_param: impl Fn(&str) -> Option<String>) -> RetryConfig {
++        let parse_usize = |key: &str, default: usize| {
++            get_param(key)
++                .and_then(|value| value.parse::<usize>().ok())
++                .unwrap_or(default)
++                .min(100)
++        };
++        let parse_ms = |key: &str, default: u64| {
++            get_param(key)
++                .and_then(|value| value.parse::<u64>().ok())
++                .unwrap_or(default)
++                .min(600_000)
++        };
++
++        let max_retries = parse_usize("OPENROUTER_MAX_RETRIES", OPENROUTER_DEFAULT_MAX_RETRIES);
++        let initial_delay_ms = parse_ms(
++            "OPENROUTER_RETRY_INITIAL_DELAY_MS",
++            OPENROUTER_DEFAULT_RETRY_INITIAL_DELAY_MS,
++        );
++        let increment_ms = parse_ms(
++            "OPENROUTER_RETRY_INCREMENT_MS",
++            OPENROUTER_DEFAULT_RETRY_INCREMENT_MS,
++        );
++        let max_delay_ms = parse_ms(
++            "OPENROUTER_RETRY_MAX_DELAY_MS",
++            OPENROUTER_DEFAULT_RETRY_MAX_DELAY_MS,
++        )
++        .max(initial_delay_ms);
++
++        RetryConfig::new(max_retries, initial_delay_ms, 2.0, max_delay_ms)
++            .linear_backoff(increment_ms)
++            .without_jitter()
++            .transient_only()
++    }
++
++    pub fn with_retry_config(mut self, retry_config: RetryConfig) -> Self {
++        self.retry_config = retry_config;
++        self
+     }
+ 
+     async fn get_or_fetch_models(&self) -> Result<Arc<[OpenRouterModel]>, ProviderError> {
+@@ -182,17 +233,240 @@
+         model_config: &ModelConfig,
+         payload: &Value,
+     ) -> Result<reqwest::Response, ProviderError> {
+-        self.with_retry(|| async {
+-            let resp = self
+-                .api_client
+-                .request("api/v1/chat/completions")
+-                .model_headers(model_config)?
+-                .streaming(true)
+-                .response_post(payload)
+-                .await?;
+-            handle_status(resp).await
+-        })
+-        .await
++        let response = self
++            .api_client
++            .request("api/v1/chat/completions")
++            .model_headers(model_config)?
++            .streaming(true)
++            .response_post(payload)
++            .await?;
++        handle_status(response).await
++    }
++
++    /// Retry an OpenAI-compatible SSE failure only before any raw model output
++    /// has started (text, reasoning, or even a partial tool-call delta). The
++    /// first parsed message is held back until this pre-output check completes;
++    /// after it is yielded, the remainder of the stream is passed through
++    /// unchanged. HTTP and SSE errors share one retry budget so nested retry
++    /// loops cannot multiply the configured cap.
++    async fn stream_with_sse_retry(
++        &self,
++        model_config: &ModelConfig,
++        initial_payload: &Value,
++        sent_reasoning_disable: bool,
++    ) -> Result<MessageStream, ProviderError> {
++        let retry_config = <Self as Provider>::retry_config(self);
++        let mut retries = 0usize;
++        let mut payload = initial_payload.clone();
++        let mut reasoning_downgraded = false;
++
++        loop {
++            let mut log = start_log(model_config, &payload)?;
++            let response = match self.post_chat_completions(model_config, &payload).await {
++                Ok(response) => response,
++                Err(error)
++                    if sent_reasoning_disable
++                        && !reasoning_downgraded
++                        && is_mandatory_reasoning_error(&error) =>
++                {
++                    let _ = log.error(&error);
++                    payload["reasoning"] = json!({ "effort": "low" });
++                    reasoning_downgraded = true;
++                    tracing::debug!(
++                        "OpenRouter requires reasoning; retrying with low reasoning effort"
++                    );
++                    continue;
++                }
++                Err(error) => {
++                    let _ = log.error(&error);
++                    if should_retry(&error, &retry_config)
++                        && retries < retry_config.max_retries()
++                    {
++                        retries += 1;
++                        let delay = match &error {
++                            ProviderError::RateLimitExceeded {
++                                retry_delay: Some(provider_delay),
++                                ..
++                            } => *provider_delay,
++                            _ => retry_config.delay_for_attempt(retries),
++                        };
++                        tracing::warn!(
++                            retry = retries,
++                            max_retries = retry_config.max_retries(),
++                            ?delay,
++                            %error,
++                            "OpenRouter request failed before streaming; retrying"
++                        );
++                        sleep_openrouter_retry(delay).await;
++                        continue;
++                    }
++                    return Err(error);
++                }
++            };
++
++            // Retry-After is useful even when the 429 is encoded inside an
++            // HTTP-200 SSE stream rather than returned as an HTTP status.
++            let retry_after = crate::http_status::extract_retry_after(response.headers(), None);
++            let output_started = Arc::new(AtomicBool::new(false));
++            let mut response_stream = stream_openai_compat_with_output_observer(
++                response,
++                log,
++                Some(output_started.clone()),
++            )?;
++            let mut pre_output = Vec::new();
++            let mut retry_delay = None;
++
++            while let Some(item) = response_stream.next().await {
++                match item {
++                    Ok((None, usage)) => {
++                        // Usage-only chunks do not constitute user-visible model
++                        // output. Buffer them until we know whether this attempt
++                        // is going to be accepted or discarded.
++                        pre_output.push(Ok((None, usage)));
++                    }
++                    Ok((Some(message), usage)) => {
++                        // The first assistant message (including reasoning or a
++                        // completed tool call) is the commit point. From here on
++                        // retries are disabled and streaming remains unchanged.
++                        let first_message = Ok((Some(message), usage));
++                        let combined = stream::iter(pre_output)
++                            .chain(stream::once(async move { first_message }))
++                            .chain(response_stream);
++                        return Ok(Box::pin(combined));
++                    }
++                    Err(error) => {
++                        let error = classify_openrouter_stream_error(error, retry_after);
++                        let model_output_started = output_started.load(Ordering::Acquire);
++                        let retryable = is_retryable_openrouter_stream_error(&error);
++                        if !model_output_started
++                            && retryable
++                            && retries < retry_config.max_retries()
++                        {
++                            retries += 1;
++                            let delay = match &error {
++                                ProviderError::RateLimitExceeded {
++                                    retry_delay: Some(provider_delay),
++                                    ..
++                                } => *provider_delay,
++                                _ => retry_config
++                                    .delay_for_attempt(retries)
++                                    .max(retry_after.unwrap_or_default()),
++                            };
++                            tracing::warn!(
++                                retry = retries,
++                                max_retries = retry_config.max_retries(),
++                                ?delay,
++                                %error,
++                                "OpenRouter SSE failed before assistant output; retrying"
++                            );
++                            retry_delay = Some(delay);
++                            break;
++                        }
++                        if model_output_started && retryable {
++                            tracing::warn!(
++                                %error,
++                                "OpenRouter SSE failed after model output started; not retrying to avoid duplicate output or tool execution"
++                            );
++                        }
++
++                        // Do not retry after any raw text, reasoning, or tool-call
++                        // delta. The parser can buffer partial tool calls without
++                        // yielding a complete Message, so checking MessageStream
++                        // output alone is not sufficient for safe retries.
++                        // Non-retryable errors (or exhausted retries) are
++                        // delivered through the usual MessageStream error path.
++                        pre_output.push(Err(error));
++                        return Ok(Box::pin(stream::iter(pre_output)));
++                    }
++                }
++            }
++
++            if let Some(delay) = retry_delay {
++                // Release the failed response body/connection before waiting.
++                drop(response_stream);
++                sleep_openrouter_retry(delay).await;
++                continue;
++            }
++
++            // A stream that ends without any assistant message is still a valid
++            // empty/usage-only response; preserve its buffered metadata.
++            return Ok(Box::pin(stream::iter(pre_output)));
++        }
++    }
++}
++
++async fn sleep_openrouter_retry(delay: Duration) {
++    let skip_backoff = std::env::var("GOOSE_PROVIDER_SKIP_BACKOFF")
++        .unwrap_or_default()
++        .parse::<bool>()
++        .unwrap_or(false);
++    if skip_backoff {
++        tracing::info!("Skipping OpenRouter retry delay due to GOOSE_PROVIDER_SKIP_BACKOFF");
++    } else {
++        tracing::info!(?delay, "Waiting before OpenRouter retry");
++        tokio::time::sleep(delay).await;
++    }
++}
++
++fn is_rate_limit_message(message: &str) -> bool {
++    let message = message.to_ascii_lowercase();
++    [
++        "rate limit",
++        "rate-limit",
++        "rate_limit",
++        "too many requests",
++        "http 429",
++        "status 429",
++    ]
++    .iter()
++    .any(|pattern| message.contains(pattern))
++}
++
++fn classify_openrouter_stream_error(
++    error: ProviderError,
++    retry_after: Option<Duration>,
++) -> ProviderError {
++    match error {
++        ProviderError::ServerError(details) if is_rate_limit_message(&details) => {
++            ProviderError::RateLimitExceeded {
++                details,
++                retry_delay: retry_after,
++            }
++        }
++        other => other,
++    }
++}
++
++fn is_retryable_openrouter_stream_error(error: &ProviderError) -> bool {
++    match error {
++        ProviderError::RateLimitExceeded { .. } => true,
++        // A dropped connection before the first assistant message is safe to
++        // retry. Parser/JSON decode failures are deterministic and are not.
++        ProviderError::NetworkError(details) => {
++            !details.to_ascii_lowercase().contains("stream decode error")
++        }
++        ProviderError::ServerError(details) => {
++            let details = details.to_ascii_lowercase();
++            [
++                "rate limit",
++                "rate-limit",
++                "rate_limit",
++                "too many requests",
++                "overloaded",
++                "service unavailable",
++                "temporarily unavailable",
++                "internal server error",
++                "upstream error",
++                "status 500",
++                "status 502",
++                "status 503",
++                "status 504",
++                "status 524",
++            ]
++            .iter()
++            .any(|pattern| details.contains(pattern))
++        }
++        _ => false,
+     }
+ }
+ 
+@@ -497,6 +771,28 @@
+                     false,
+                 ),
+                 ConfigKey::new(OPENROUTER_PARAMETERS_CONFIG_KEY, false, false, None, false),
++                ConfigKey::new("OPENROUTER_MAX_RETRIES", false, false, Some("10"), false),
++                ConfigKey::new(
++                    "OPENROUTER_RETRY_INITIAL_DELAY_MS",
++                    false,
++                    false,
++                    Some("5000"),
++                    false,
++                ),
++                ConfigKey::new(
++                    "OPENROUTER_RETRY_INCREMENT_MS",
++                    false,
++                    false,
++                    Some("5000"),
++                    false,
++                ),
++                ConfigKey::new(
++                    "OPENROUTER_RETRY_MAX_DELAY_MS",
++                    false,
++                    false,
++                    Some("50000"),
++                    false,
++                ),
+             ],
+         )
+     }
+@@ -557,6 +853,10 @@
+ impl Provider for OpenRouterProvider {
+     fn get_name(&self) -> &str {
+         &self.name
++    }
++
++    fn retry_config(&self) -> RetryConfig {
++        self.retry_config.clone()
+     }
+ 
+     fn skip_canonical_filtering(&self) -> bool {
+@@ -658,24 +958,8 @@
+             obj.insert("usage".to_string(), json!({ "include": true }));
+         }
+ 
+-        let mut log = start_log(model_config, &payload)?;
+-
+-        let response = match self.post_chat_completions(model_config, &payload).await {
+-            // Mandatory-reasoning endpoints reject the disable request, so
+-            // downgrade to the lowest effort they all accept and retry once.
+-            Err(error) if sent_reasoning_disable && is_mandatory_reasoning_error(&error) => {
+-                let _ = log.error(&error);
+-                payload["reasoning"] = json!({ "effort": "low" });
+-                log = start_log(model_config, &payload)?;
+-                self.post_chat_completions(model_config, &payload).await
+-            }
+-            result => result,
+-        }
+-        .inspect_err(|e| {
+-            let _ = log.error(e);
+-        })?;
+-
+-        stream_openai_compat(response, log)
++        self.stream_with_sse_retry(model_config, &payload, sent_reasoning_disable)
++            .await
+     }
+ }
+ 
+@@ -683,6 +967,222 @@
+ mod tests {
+     use super::*;
+     use crate::base::ProviderDescriptor;
++    use std::sync::Arc;
++
++    #[test]
++    fn openrouter_sse_rate_limit_error_is_retryable() {
++        let error = classify_openrouter_stream_error(
++            ProviderError::ServerError(
++                "Rate limit exceeded: Provider returned error.".to_string(),
++            ),
++            Some(Duration::from_secs(12)),
++        );
++
++        assert!(is_retryable_openrouter_stream_error(&error));
++        match error {
++            ProviderError::RateLimitExceeded { retry_delay, .. } => {
++                assert_eq!(retry_delay, Some(Duration::from_secs(12)));
++            }
++            other => panic!("expected a typed rate-limit error, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn openrouter_does_not_retry_permanent_sse_errors() {
++        let error = ProviderError::ServerError("invalid request payload".to_string());
++        assert!(!is_retryable_openrouter_stream_error(&error));
++    }
++
++    #[test]
++    fn openrouter_retry_config_uses_requested_defaults() {
++        let config = OpenRouterProvider::load_retry_config(|_| None);
++        assert_eq!(config.max_retries(), 10);
++        let delays: Vec<u64> = (1..=10)
++            .map(|attempt| config.delay_for_attempt(attempt).as_secs())
++            .collect();
++        assert_eq!(delays, vec![5, 10, 15, 20, 25, 30, 35, 40, 45, 50]);
++    }
++
++    #[test]
++    fn openrouter_retry_settings_can_be_overridden_by_config() {
++        let config = OpenRouterProvider::load_retry_config(|key| match key {
++            "OPENROUTER_MAX_RETRIES" => Some("4".to_string()),
++            "OPENROUTER_RETRY_INITIAL_DELAY_MS" => Some("2000".to_string()),
++            "OPENROUTER_RETRY_INCREMENT_MS" => Some("3000".to_string()),
++            "OPENROUTER_RETRY_MAX_DELAY_MS" => Some("8000".to_string()),
++            _ => None,
++        });
++        assert_eq!(config.max_retries(), 4);
++        let delays: Vec<u64> = (1..=4)
++            .map(|attempt| config.delay_for_attempt(attempt).as_secs())
++            .collect();
++        assert_eq!(delays, vec![2, 5, 8, 8]);
++    }
++
++    #[tokio::test]
++    async fn stream_retries_rate_limit_sse_before_first_message() {
++        use futures::StreamExt;
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        use wiremock::matchers::{method, path};
++        use wiremock::{Mock, MockServer, ResponseTemplate};
++
++        let _env = env_lock::lock_env([("GOOSE_PROVIDER_SKIP_BACKOFF", Some("true"))]);
++        let server = MockServer::start().await;
++        let calls = Arc::new(AtomicUsize::new(0));
++        let responder_calls = calls.clone();
++        Mock::given(method("POST"))
++            .and(path("/api/v1/chat/completions"))
++            .respond_with(move |_request: &wiremock::Request| {
++                if responder_calls.fetch_add(1, Ordering::SeqCst) == 0 {
++                    ResponseTemplate::new(200)
++                        .insert_header("content-type", "text/event-stream")
++                        .set_body_string(concat!(
++                            "data: {\"error\":{\"message\":\"Rate limit exceeded: Provider returned error.\"}}\n\n"
++                        ))
++                } else {
++                    ResponseTemplate::new(200)
++                        .insert_header("content-type", "text/event-stream")
++                        .set_body_string(concat!(
++                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"}}]}\n\n",
++                            "data: [DONE]\n\n"
++                        ))
++                }
++            })
++            .mount(&server)
++            .await;
++
++        let provider = OpenRouterProvider::new(
++            ApiClient::new_with_tls(
++                server.uri(),
++                crate::api_client::AuthMethod::BearerToken("test-key".to_string()),
++                None,
++            )
++            .unwrap(),
++            None,
++            None,
++        );
++        let mut stream = provider
++            .stream(
++                &model_config("baidu/ernie-5.5-flash-preview:free"),
++                "system",
++                &[Message::user().with_text("hi")],
++                &[],
++            )
++            .await
++            .unwrap();
++        let received: Vec<_> = stream.by_ref().collect().await;
++
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++        assert!(received.iter().any(|item| matches!(item, Ok((Some(_), _)))));
++        assert!(received.iter().all(|result| result.is_ok()));
++    }
++
++    #[tokio::test]
++    async fn stream_does_not_retry_rate_limit_after_assistant_output() {
++        use futures::StreamExt;
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        use wiremock::matchers::{method, path};
++        use wiremock::{Mock, MockServer, ResponseTemplate};
++
++        let _env = env_lock::lock_env([("GOOSE_PROVIDER_SKIP_BACKOFF", Some("true"))]);
++        let server = MockServer::start().await;
++        let calls = Arc::new(AtomicUsize::new(0));
++        let responder_calls = calls.clone();
++        Mock::given(method("POST"))
++            .and(path("/api/v1/chat/completions"))
++            .respond_with(move |_request: &wiremock::Request| {
++                responder_calls.fetch_add(1, Ordering::SeqCst);
++                ResponseTemplate::new(200)
++                    .insert_header("content-type", "text/event-stream")
++                    .set_body_string(concat!(
++                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
++                        "data: {\"error\":{\"message\":\"Rate limit exceeded: Provider returned error.\"}}\n\n"
++                    ))
++            })
++            .mount(&server)
++            .await;
++
++        let provider = OpenRouterProvider::new(
++            ApiClient::new_with_tls(
++                server.uri(),
++                crate::api_client::AuthMethod::BearerToken("test-key".to_string()),
++                None,
++            )
++            .unwrap(),
++            None,
++            None,
++        );
++        let mut stream = provider
++            .stream(
++                &model_config("baidu/ernie-5.5-flash-preview:free"),
++                "system",
++                &[Message::user().with_text("hi")],
++                &[],
++            )
++            .await
++            .unwrap();
++        let received: Vec<_> = stream.by_ref().collect().await;
++
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++        assert!(received.iter().any(|item| matches!(item, Ok((Some(_), _)))));
++        assert!(received.iter().any(|item| {
++            matches!(item, Err(ProviderError::RateLimitExceeded { .. }))
++                || matches!(item, Err(ProviderError::ServerError(message)) if message.contains("Rate limit"))
++        }));
++    }
++
++    #[tokio::test]
++    async fn stream_does_not_retry_after_partial_tool_call_delta() {
++        use futures::StreamExt;
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        use wiremock::matchers::{method, path};
++        use wiremock::{Mock, MockServer, ResponseTemplate};
++
++        let _env = env_lock::lock_env([("GOOSE_PROVIDER_SKIP_BACKOFF", Some("true"))]);
++        let server = MockServer::start().await;
++        let calls = Arc::new(AtomicUsize::new(0));
++        let responder_calls = calls.clone();
++        Mock::given(method("POST"))
++            .and(path("/api/v1/chat/completions"))
++            .respond_with(move |_request: &wiremock::Request| {
++                responder_calls.fetch_add(1, Ordering::SeqCst);
++                ResponseTemplate::new(200)
++                    .insert_header("content-type", "text/event-stream")
++                    .set_body_string(concat!(
++                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{\"}}]}}]}\n\n",
++                        "data: {\"error\":{\"message\":\"Rate limit exceeded: Provider returned error.\"}}\n\n"
++                    ))
++            })
++            .mount(&server)
++            .await;
++
++        let provider = OpenRouterProvider::new(
++            ApiClient::new_with_tls(
++                server.uri(),
++                crate::api_client::AuthMethod::BearerToken("test-key".to_string()),
++                None,
++            )
++            .unwrap(),
++            None,
++            None,
++        );
++        let mut stream = provider
++            .stream(
++                &model_config("baidu/ernie-5.5-flash-preview:free"),
++                "system",
++                &[Message::user().with_text("hi")],
++                &[],
++            )
++            .await
++            .unwrap();
++        let received: Vec<_> = stream.by_ref().collect().await;
++
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++        assert!(received.iter().any(|item| {
++            matches!(item, Err(ProviderError::RateLimitExceeded { .. }))
++                || matches!(item, Err(ProviderError::ServerError(message)) if message.contains("Rate limit"))
++        }));
++    }
+ 
+     fn model_config(model_name: &str) -> ModelConfig {
+         ModelConfig {
+@@ -707,6 +1207,14 @@
+             .config_keys
+             .iter()
+             .any(|key| key.name == OPENROUTER_PARAMETERS_CONFIG_KEY));
++        for key in [
++            "OPENROUTER_MAX_RETRIES",
++            "OPENROUTER_RETRY_INITIAL_DELAY_MS",
++            "OPENROUTER_RETRY_INCREMENT_MS",
++            "OPENROUTER_RETRY_MAX_DELAY_MS",
++        ] {
++            assert!(metadata.config_keys.iter().any(|config| config.name == key));
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/oi-kit-providers/src/openai_compatible.rs b/crates/oi-kit-providers/src/openai_compatible.rs
+--- a/crates/oi-kit-providers/src/openai_compatible.rs
++++ b/crates/oi-kit-providers/src/openai_compatible.rs
+@@ -8,6 +8,8 @@
+ #[cfg(test)]
+ use reqwest::StatusCode;
+ use serde_json::Value;
++use std::sync::atomic::AtomicBool;
++use std::sync::Arc;
+ use tokio::pin;
+ use tokio_stream::StreamExt;
+ use tokio_util::codec::{FramedRead, LinesCodec};
+@@ -20,7 +22,7 @@
+ use crate::errors::ProviderError;
+ use crate::formats::openai::{
+     create_request, create_request_for_model_with_options, get_cost, get_usage,
+-    record_response_metadata, response_to_message, response_to_streaming_message,
++    record_response_metadata, response_to_message, response_to_streaming_message_with_output_observer,
+     OpenAiFormatOptions,
+ };
+ use crate::formats::openai_responses::responses_api_to_streaming_message;
+@@ -257,7 +259,18 @@
+ 
+ pub fn stream_openai_compat(
+     response: Response,
++    log: Option<Box<dyn RequestLogHandle>>,
++) -> Result<MessageStream, ProviderError> {
++    stream_openai_compat_with_output_observer(response, log, None)
++}
++
++/// OpenAI-compatible SSE stream adapter that can flag the first raw model
++/// output delta, including partial tool-call chunks that the message parser
++/// buffers before yielding a complete Message.
++pub fn stream_openai_compat_with_output_observer(
++    response: Response,
+     mut log: Option<Box<dyn RequestLogHandle>>,
++    output_started: Option<Arc<AtomicBool>>,
+ ) -> Result<MessageStream, ProviderError> {
+     let request_id = extract_request_id(response.headers());
+     let stream = response.bytes_stream().map_err(std::io::Error::other);
+@@ -267,7 +280,10 @@
+         let framed = FramedRead::new(stream_reader, LinesCodec::new())
+             .map_err(Error::from);
+ 
+-        let message_stream = response_to_streaming_message(framed);
++        let message_stream = response_to_streaming_message_with_output_observer(
++            framed,
++            output_started,
++        );
+         pin!(message_stream);
+         while let Some(message) = message_stream.next().await {
+             let (message, mut usage) = message.map_err(|e|
+diff --git a/crates/oi-kit-provider-types/src/formats/openai.rs b/crates/oi-kit-provider-types/src/formats/openai.rs
+--- a/crates/oi-kit-provider-types/src/formats/openai.rs
++++ b/crates/oi-kit-provider-types/src/formats/openai.rs
+@@ -24,7 +24,8 @@
+ use serde_json::{json, Value};
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+-use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, OnceLock};
+ 
+ type ToolCallData = HashMap<
+     i32,
+@@ -1311,7 +1312,20 @@
+ }
+ 
+ pub fn response_to_streaming_message<S>(
++    stream: S,
++) -> impl Stream<Item = anyhow::Result<(Option<Message>, Option<ProviderUsage>)>> + 'static
++where
++    S: Stream<Item = anyhow::Result<String>> + Unpin + MaybeSend + 'static,
++{
++    response_to_streaming_message_with_output_observer(stream, None)
++}
++
++/// Parse an OpenAI-compatible SSE stream while recording whether any model
++/// output (text, reasoning, or tool-call delta) has appeared. This is used by
++/// providers that can safely retry only before the model starts responding.
++pub fn response_to_streaming_message_with_output_observer<S>(
+     mut stream: S,
++    output_started: Option<Arc<AtomicBool>>,
+ ) -> impl Stream<Item = anyhow::Result<(Option<Message>, Option<ProviderUsage>)>> + 'static
+ where
+     S: Stream<Item = anyhow::Result<String>> + Unpin + MaybeSend + 'static,
+@@ -1361,6 +1375,9 @@
+                 last_response_id = Some(id.clone());
+             }
+             if chunk.choices.first().is_some_and(|choice| choice.delta.is_model_output()) {
++                if let Some(output_started) = &output_started {
++                    output_started.store(true, Ordering::Release);
++                }
+                 first_token_at.get_or_insert_with(chrono::Utc::now);
+             }
+ 
+diff --git a/crates/oi-kit-provider-types/src/retry.rs b/crates/oi-kit-provider-types/src/retry.rs
+--- a/crates/oi-kit-provider-types/src/retry.rs
++++ b/crates/oi-kit-provider-types/src/retry.rs
+@@ -29,6 +29,12 @@
+     /// When true, only retry on transient errors (ServerError, NetworkError,
+     /// RateLimitExceeded). RequestFailed (4xx client errors) will not be retried.
+     pub transient_only: bool,
++    /// Optional additive interval for linear backoff. When set, attempt N waits
++    /// `initial_interval_ms + (N - 1) * linear_increment_ms`, capped by
++    /// `max_interval_ms`. When unset, the existing exponential strategy is used.
++    pub linear_increment_ms: Option<u64>,
++    /// Whether to randomize delays to avoid synchronized retries.
++    pub jitter: bool,
+ }
+ 
+ impl Default for RetryConfig {
+@@ -39,6 +45,8 @@
+             backoff_multiplier: DEFAULT_BACKOFF_MULTIPLIER,
+             max_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,
+             transient_only: false,
++            linear_increment_ms: None,
++            jitter: true,
+         }
+     }
+ }
+@@ -56,7 +64,21 @@
+             backoff_multiplier,
+             max_interval_ms,
+             transient_only: false,
+-        }
++            linear_increment_ms: None,
++            jitter: true,
++        }
++    }
++
++    /// Use additive (linear) backoff instead of exponential backoff.
++    pub fn linear_backoff(mut self, increment_ms: u64) -> Self {
++        self.linear_increment_ms = Some(increment_ms);
++        self
++    }
++
++    /// Disable randomized jitter so configured delays are deterministic.
++    pub fn without_jitter(mut self) -> Self {
++        self.jitter = false;
++        self
+     }
+ 
+     pub fn transient_only(mut self) -> Self {
+@@ -73,11 +95,20 @@
+             return Duration::from_millis(0);
+         }
+ 
+-        let exponent = (attempt - 1) as u32;
+-        let base_delay_ms = (self.initial_interval_ms as f64
+-            * self.backoff_multiplier.powi(exponent as i32)) as u64;
++        let base_delay_ms = if let Some(increment_ms) = self.linear_increment_ms {
++            self.initial_interval_ms.saturating_add(
++                increment_ms.saturating_mul((attempt - 1) as u64),
++            )
++        } else {
++            let exponent = (attempt - 1) as u32;
++            (self.initial_interval_ms as f64
++                * self.backoff_multiplier.powi(exponent as i32)) as u64
++        };
+ 
+         let capped_delay_ms = std::cmp::min(base_delay_ms, self.max_interval_ms);
++        if !self.jitter {
++            return Duration::from_millis(capped_delay_ms);
++        }
+ 
+         let jitter_factor_to_avoid_thundering_herd = 0.8 + (rand::random::<f64>() * 0.4);
+         let jitter_delay_ms =
+@@ -276,6 +307,25 @@
+     use super::*;
+ 
+     #[test]
++    fn linear_backoff_is_additive_and_deterministic() {
++        let config = RetryConfig::new(10, 5_000, 2.0, 50_000)
++            .linear_backoff(5_000)
++            .without_jitter();
++        let delays: Vec<u64> = (1..=10)
++            .map(|attempt| config.delay_for_attempt(attempt).as_secs())
++            .collect();
++        assert_eq!(delays, vec![5, 10, 15, 20, 25, 30, 35, 40, 45, 50]);
++        assert_eq!(config.delay_for_attempt(11).as_secs(), 50);
++    }
++
++    #[test]
++    fn default_backoff_keeps_exponential_jitter_enabled() {
++        let config = RetryConfig::default();
++        assert_eq!(config.linear_increment_ms, None);
++        assert!(config.jitter);
++    }
++
++    #[test]
+     fn default_config_retries_request_failed() {
+         let config = RetryConfig::default();
+         let error = ProviderError::RequestFailed("Bad request (400): model not found".into());
+diff --git a/crates/goose/src/providers/openrouter_def.rs b/crates/goose/src/providers/openrouter_def.rs
+--- a/crates/goose/src/providers/openrouter_def.rs
++++ b/crates/goose/src/providers/openrouter_def.rs
+@@ -52,6 +52,17 @@
+         .get_param("OPENROUTER_HOST")
+         .unwrap_or_else(|_| "https://openrouter.ai".to_string());
+     let configured_parameters = configured_openrouter_parameters(config)?;
++    let retry_config = OpenRouterProvider::load_retry_config(|key| {
++        config
++            .get_param::<Value>(key)
++            .ok()
++            .and_then(|value| match value {
++                Value::String(value) => Some(value),
++                Value::Number(value) => Some(value.to_string()),
++                _ => None,
++            })
++            .or_else(|| std::env::var(key).ok())
++    });
+ 
+     let api_client = ApiClient::new_with_tls(host, AuthMethod::BearerToken(api_key), tls_config)?
+         .with_request_builder(crate::session_context::session_id_request_builder())
+@@ -63,7 +74,8 @@
+         api_client,
+         configured_parameters,
+         Some(Box::new(crate::session_context::current_session_id)),
+-    ))
++    )
++    .with_retry_config(retry_config))
+ }
+ 
+ fn configured_openrouter_parameters(config: &Config) -> Result<Option<HashMap<String, Value>>> {
