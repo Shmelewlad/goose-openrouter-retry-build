@@ -11,10 +11,29 @@ jobs:
     name: Test and build Goose Desktop for Windows x64
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      # Keep CMake/llama.cpp temporary paths short on Windows runners.
+      CARGO_TARGET_DIR: C:/g-t
+      CMAKE_GENERATOR: Ninja
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
 
     steps:
       - name: Check out this build recipe (patch + workflow)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize MSVC x64 build environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja build system
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Ninja installation failed" }
+          }
+          ninja --version
 
       - name: Clone Goose v1.61.1 and apply patch
         shell: pwsh
@@ -53,7 +72,7 @@ jobs:
           cargo build --release --target x86_64-pc-windows-msvc -p goose-cli --bin goose
           if ($LASTEXITCODE -ne 0) { throw "Goose Windows backend build failed" }
 
-          $binary = "target/x86_64-pc-windows-msvc/release/goose.exe"
+          $binary = Join-Path $env:CARGO_TARGET_DIR "x86_64-pc-windows-msvc\release\goose.exe"
           if (-not (Test-Path $binary)) { throw "Expected backend binary not found: $binary" }
           Get-Item $binary
 
@@ -71,25 +90,27 @@ jobs:
           pnpm --version
 
       - name: Prepare desktop backend files
-        shell: bash
+        shell: pwsh
         working-directory: goose-src
         run: |
-          rm -rf ./ui/desktop/src/bin
-          mkdir -p ./ui/desktop/src/bin
-          cp -f ./target/x86_64-pc-windows-msvc/release/goose.exe ./ui/desktop/src/bin/
+          $destination = Join-Path (Get-Location) "ui/desktop/src/bin"
+          if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $destination | Out-Null
 
-          if [ -d "./ui/desktop/src/platform/windows/bin" ]; then
-            for file in ./ui/desktop/src/platform/windows/bin/*.{exe,dll,cmd}; do
-              filename="$(basename "$file")"
-              if [ -f "$file" ] && [ "$filename" != "goose.exe" ]; then
-                cp -f "$file" ./ui/desktop/src/bin/
-              fi
-            done
+          $binary = Join-Path $env:CARGO_TARGET_DIR "x86_64-pc-windows-msvc\release\goose.exe"
+          Copy-Item $binary $destination -Force
 
-            if [ -d "./ui/desktop/src/platform/windows/bin/goose-npm" ]; then
-              cp -r ./ui/desktop/src/platform/windows/bin/goose-npm/ ./ui/desktop/src/bin/goose-npm/
-            fi
-          fi
+          $platformBin = Join-Path (Get-Location) "ui/desktop/src/platform/windows/bin"
+          if (Test-Path $platformBin) {
+            Get-ChildItem $platformBin -File | Where-Object {
+              $_.Extension -in @(".exe", ".dll", ".cmd") -and $_.Name -ne "goose.exe"
+            } | Copy-Item -Destination $destination -Force
+
+            $npmDir = Join-Path $platformBin "goose-npm"
+            if (Test-Path $npmDir) {
+              Copy-Item $npmDir (Join-Path $destination "goose-npm") -Recurse -Force
+            }
+          }
 
       - name: Force HTTPS for Git dependencies
         shell: bash
