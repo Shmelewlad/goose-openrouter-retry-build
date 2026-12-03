@@ -1,0 +1,132 @@
+name: Build patched Goose Desktop (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Test and build Goose Desktop for Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out this build recipe (patch + workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Clone Goose v1.61.1 and apply patch
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v1.61.1 https://github.com/aaif-goose/goose.git goose-src
+          if ($LASTEXITCODE -ne 0) { throw "Could not clone Goose v1.61.1" }
+
+          git -C goose-src apply --check "$env:GITHUB_WORKSPACE/goose-1.61.1-openrouter-sse-retry.patch"
+          if ($LASTEXITCODE -ne 0) { throw "Patch does not apply cleanly to Goose v1.61.1" }
+
+          git -C goose-src apply "$env:GITHUB_WORKSPACE/goose-1.61.1-openrouter-sse-retry.patch"
+          if ($LASTEXITCODE -ne 0) { throw "Could not apply OpenRouter retry patch" }
+
+      - name: Set up Rust Windows target
+        shell: pwsh
+        working-directory: goose-src
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Could not install Windows MSVC Rust target" }
+
+      - name: Run Retry unit tests
+        shell: pwsh
+        working-directory: goose-src
+        run: |
+          cargo test -p oi-kit-provider-types retry::tests
+          if ($LASTEXITCODE -ne 0) { throw "oi-kit-provider-types retry tests failed" }
+
+          cargo test -p oi-kit-providers openrouter::tests
+          if ($LASTEXITCODE -ne 0) { throw "OpenRouter provider tests failed" }
+
+      - name: Build Goose backend for Windows
+        shell: pwsh
+        working-directory: goose-src
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc -p goose-cli --bin goose
+          if ($LASTEXITCODE -ne 0) { throw "Goose Windows backend build failed" }
+
+          $binary = "target/x86_64-pc-windows-msvc/release/goose.exe"
+          if (-not (Test-Path $binary)) { throw "Expected backend binary not found: $binary" }
+          Get-Item $binary
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+
+      - name: Install pnpm
+        shell: pwsh
+        run: |
+          npm install --global pnpm@10.30.3
+          if ($LASTEXITCODE -ne 0) { throw "pnpm installation failed" }
+          node --version
+          pnpm --version
+
+      - name: Prepare desktop backend files
+        shell: bash
+        working-directory: goose-src
+        run: |
+          rm -rf ./ui/desktop/src/bin
+          mkdir -p ./ui/desktop/src/bin
+          cp -f ./target/x86_64-pc-windows-msvc/release/goose.exe ./ui/desktop/src/bin/
+
+          if [ -d "./ui/desktop/src/platform/windows/bin" ]; then
+            for file in ./ui/desktop/src/platform/windows/bin/*.{exe,dll,cmd}; do
+              filename="$(basename "$file")"
+              if [ -f "$file" ] && [ "$filename" != "goose.exe" ]; then
+                cp -f "$file" ./ui/desktop/src/bin/
+              fi
+            done
+
+            if [ -d "./ui/desktop/src/platform/windows/bin/goose-npm" ]; then
+              cp -r ./ui/desktop/src/platform/windows/bin/goose-npm/ ./ui/desktop/src/bin/goose-npm/
+            fi
+          fi
+
+      - name: Force HTTPS for Git dependencies
+        shell: bash
+        run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://github.com/".insteadOf "git+ssh://git@github.com/"
+
+      - name: Build Windows Desktop package
+        shell: bash
+        working-directory: goose-src/ui/desktop
+        env:
+          ELECTRON_PLATFORM: win32
+        run: |
+          pnpm install --frozen-lockfile
+          node scripts/build-main.js
+          node scripts/prepare-platform-binaries.js
+          pnpm run make --platform=win32 --arch=x64
+
+      - name: Prepare flat Windows distribution
+        shell: bash
+        working-directory: goose-src
+        run: |
+          mkdir -p ./ui/desktop/out/Goose-win32-x64/resources/bin
+          cp -r ./ui/desktop/src/bin/* ./ui/desktop/out/Goose-win32-x64/resources/bin/
+
+          mkdir -p ./ui/desktop/dist-windows
+          cp -r ./ui/desktop/out/Goose-win32-x64/* ./ui/desktop/dist-windows/
+
+          test -f ./ui/desktop/dist-windows/Goose.exe
+          test -f ./ui/desktop/dist-windows/resources/bin/goose.exe
+          ls -la ./ui/desktop/dist-windows/
+
+      - name: Upload patched Goose Desktop artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Goose-win32-x64-openrouter-retry
+          path: goose-src/ui/desktop/dist-windows/
+          if-no-files-found: error
+          retention-days: 7
