@@ -128,7 +128,7 @@ new_compatibility = '''fn apply_openrouter_compatibility(model_name: &str, paylo
     }
 
     // reasoning_details is an OpenRouter continuation field for reasoning models.
-    // It must be replayed for Recursive/Flint and other non-Gemini models too.
+    // It must be replayed for any OpenRouter reasoning model that returned this field.
     openrouter_format::add_reasoning_details_to_request(payload, messages);
 }
 '''
