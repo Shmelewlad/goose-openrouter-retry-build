@@ -4,10 +4,12 @@ on:
   push:
     branches:
       - main
+      - "fix/**"
     paths:
       - ".github/workflows/build-patched-goose-windows.yml"
       - "goose-v1.64.0-openrouter-retry.patch"
       - "finalize_openrouter_retry_patch.py"
+      - "finalize_openrouter_reasoning_patch.py"
   workflow_dispatch:
 
 permissions:
@@ -46,6 +48,9 @@ jobs:
           python "$env:GITHUB_WORKSPACE/finalize_openrouter_retry_patch.py"
           if ($LASTEXITCODE -ne 0) { throw "Could not apply the v1.64.0 retry delay/progress hotfix" }
 
+          python "$env:GITHUB_WORKSPACE/finalize_openrouter_reasoning_patch.py"
+          if ($LASTEXITCODE -ne 0) { throw "Could not apply the OpenRouter reasoning_details round-trip fix" }
+
       - name: Verify retry behavior is patched
         shell: pwsh
         working-directory: goose-src
@@ -53,7 +58,12 @@ jobs:
           $source = Get-Content crates/oi-kit-providers/src/openrouter.rs -Raw
           if (-not $source.Contains("OpenRouter: повтор")) { throw "Live retry progress notification is missing" }
           if (-not $source.Contains(".max(retry_after.unwrap_or_default())")) { throw "Retry-After lower-bound logic is missing" }
-          Write-Host "Verified: retry backoff is linear and retry progress is sent to Desktop."
+          $parser = Get-Content crates/oi-kit-provider-types/src/formats/openai.rs -Raw
+          if (-not $parser.Contains("streamed reasoning_details must not be discarded")) { throw "Streaming reasoning_details preservation is missing" }
+          if (-not $source.Contains("add_reasoning_details_to_request(payload, messages);")) { throw "Non-Gemini OpenRouter reasoning replay is missing" }
+          $http = Get-Content crates/oi-kit-providers/src/http_status.rs -Raw
+          if (-not $http.Contains("provider_diagnostic_suffix(payload.as_ref())")) { throw "Provider HTTP diagnostics are missing" }
+          Write-Host "Verified: retries, reasoning_details round-trip, and provider diagnostics are patched."
 
       - name: Initialize MSVC x64 build environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -90,6 +100,15 @@ jobs:
 
           cargo test -p oi-kit-providers openrouter::tests
           if ($LASTEXITCODE -ne 0) { throw "OpenRouter provider tests failed" }
+
+          cargo test -p oi-kit-provider-types streaming_preserves_reasoning_details_on_tool_request
+          if ($LASTEXITCODE -ne 0) { throw "Streaming reasoning_details regression test failed" }
+
+          cargo test -p oi-kit-providers reasoning_details_are_replayed_for_non_gemini_openrouter_models
+          if ($LASTEXITCODE -ne 0) { throw "Non-Gemini OpenRouter reasoning replay test failed" }
+
+          cargo test -p oi-kit-providers http_error_includes_provider_diagnostics_without_raw_response
+          if ($LASTEXITCODE -ne 0) { throw "Provider HTTP diagnostics regression test failed" }
 
       - name: Build Goose backend for Windows
         shell: pwsh
@@ -185,7 +204,7 @@ jobs:
       - name: Upload patched Goose Desktop v1.64.0 artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Goose-win32-x64-openrouter-retry-v1.64.0
+          name: Goose-win32-x64-openrouter-retry-reasoning-v1.64.0
           path: goose-src/ui/desktop/dist-windows/
           if-no-files-found: error
           retention-days: 7
