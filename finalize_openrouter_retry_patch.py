@@ -69,12 +69,13 @@ retry_replacement = r'''    fn stream_with_sse_retry(
 
             'retry: loop {
                 let mut log = start_log(&model_config, &payload)?;
-                let response = match Self::post_chat_completions(
+                let mut response = None;
+                match Self::post_chat_completions(
                     &api_client,
                     &model_config,
                     &payload,
                 ).await {
-                    Ok(response) => response,
+                    Ok(value) => response = Some(value),
                     Err(error)
                         if sent_reasoning_disable
                             && !reasoning_downgraded
@@ -120,7 +121,8 @@ retry_replacement = r'''    fn stream_with_sse_retry(
                         }
                         Err(error)?;
                     }
-                };
+                }
+                let response = response.expect("successful OpenRouter response must be present");
 
                 let retry_after =
                     crate::http_status::extract_retry_after(response.headers(), None);
