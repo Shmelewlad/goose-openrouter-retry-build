@@ -1,6 +1,6 @@
-# Goose Desktop v1.64.0 — OpenRouter SSE Retry + Flint reasoning fix
+# Goose Desktop v1.64.0 — OpenRouter SSE Retry + reasoning-context fix
 
-This build recipe targets upstream Goose v1.64.0 and applies the OpenRouter SSE retry patch, its v1.64.0 finalizer, and the Flint/Recursive reasoning-details round-trip fix.
+This build recipe targets upstream Goose v1.64.0 and applies the OpenRouter SSE retry patch, its v1.64.0 finalizer, and a model-agnostic reasoning-details round-trip fix.
 
 ## Retry behavior
 
@@ -15,12 +15,12 @@ This build recipe targets upstream Goose v1.64.0 and applies the OpenRouter SSE 
   - OPENROUTER_RETRY_INCREMENT_MS
   - OPENROUTER_RETRY_MAX_DELAY_MS
 
-## Flint / Recursive reasoning continuation fix
+## Cross-model reasoning continuation fix
 
 - Streaming `reasoning_details` chunks are preserved in metadata attached to the assistant tool call instead of being accumulated and discarded.
-- The OpenRouter adapter replays the original `reasoning_details` on the next assistant request for all OpenRouter models, not only Gemini.
+- The OpenRouter adapter replays the original `reasoning_details` on the next assistant request for any OpenRouter model that returns `reasoning_details` (including Recursive/Flint, DeepSeek, Qwen, and other reasoning families).
 - HTTP errors retain bounded diagnostic fields (`error.code`, `metadata.provider_name`, `metadata.provider_code`, and `metadata.error_type`). Raw provider payloads are not copied into the visible error.
-- Regression tests cover the streaming parser, non-Gemini OpenRouter replay, and HTTP error diagnostics.
+- Regression tests cover the streaming parser, cross-model OpenRouter replay, and HTTP error diagnostics.
 
 ## Build
 
