@@ -319,9 +319,9 @@ source = replace_once(source, test_anchor, tests, "OpenRouter regression tests")
 def drain_stream_in_test(source: str, function_name: str) -> str:
     marker = f"    async fn {function_name}() {{"
     start = source.index(marker)
-    next_test = source.find("\\n    #[tokio::test]", start)
+    next_test = source.find("\n    #[tokio::test]", start)
     if next_test < 0:
-        next_test = source.find("\\n    const MODEL_IN_CATALOG", start)
+        next_test = source.find("\n    const MODEL_IN_CATALOG", start)
     if next_test < 0:
         raise RuntimeError(f"{function_name}: could not find test boundary")
     test_source = source[start:next_test]
