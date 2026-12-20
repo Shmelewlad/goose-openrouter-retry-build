@@ -18,7 +18,12 @@ source = replace_once(
     "use crate::conversation::message::{Message, SystemNotificationType};",
     "message imports"
 )
-source = replace_once(source, "    api_client: ApiClient,", "    api_client: Arc<ApiClient>,", "OpenRouter ApiClient field")
+source = replace_once(
+    source,
+    "    #[serde(skip)]\n    api_client: ApiClient,\n    supports_streaming:",
+    "    #[serde(skip)]\n    api_client: Arc<ApiClient>,\n    supports_streaming:",
+    "OpenRouter ApiClient field"
+)
 source = replace_once(
     source,
     "        Self {\n            api_client,\n            supports_streaming: true,",
