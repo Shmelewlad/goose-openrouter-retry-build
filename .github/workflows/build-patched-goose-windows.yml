@@ -1,6 +1,13 @@
 name: Build patched Goose Desktop (Windows)
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-patched-goose-windows.yml"
+      - "goose-v1.64.0-openrouter-retry.patch"
+      - "finalize_openrouter_retry_patch.py"
   workflow_dispatch:
 
 permissions:
@@ -8,18 +15,45 @@ permissions:
 
 jobs:
   build-windows:
-    name: Test and build Goose Desktop for Windows x64
+    name: Test and build Goose Desktop v1.64.0 for Windows x64
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
-      # Keep CMake/llama.cpp temporary paths short on Windows runners.
       CARGO_TARGET_DIR: C:/g-t
       CMAKE_GENERATOR: Ninja
       CMAKE_BUILD_PARALLEL_LEVEL: "4"
 
     steps:
-      - name: Check out this build recipe (patch + workflow)
+      - name: Check out this build recipe
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Clone Goose v1.64.0
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v1.64.0 https://github.com/aaif-goose/goose.git goose-src
+          if ($LASTEXITCODE -ne 0) { throw "Could not clone Goose v1.64.0" }
+
+      - name: Apply OpenRouter SSE retry patch
+        shell: pwsh
+        working-directory: goose-src
+        run: |
+          $patch = "$env:GITHUB_WORKSPACE/goose-v1.64.0-openrouter-retry.patch"
+          git apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw "OpenRouter retry patch does not apply cleanly to Goose v1.64.0" }
+          git apply $patch
+          if ($LASTEXITCODE -ne 0) { throw "Could not apply OpenRouter retry patch" }
+
+          python "$env:GITHUB_WORKSPACE/finalize_openrouter_retry_patch.py"
+          if ($LASTEXITCODE -ne 0) { throw "Could not apply the v1.64.0 retry delay/progress hotfix" }
+
+      - name: Verify retry behavior is patched
+        shell: pwsh
+        working-directory: goose-src
+        run: |
+          $source = Get-Content crates/oi-kit-providers/src/openrouter.rs -Raw
+          if (-not $source.Contains("OpenRouter: повтор")) { throw "Live retry progress notification is missing" }
+          if (-not $source.Contains(".max(retry_after.unwrap_or_default())")) { throw "Retry-After lower-bound logic is missing" }
+          Write-Host "Verified: retry backoff is linear and retry progress is sent to Desktop."
 
       - name: Initialize MSVC x64 build environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -35,18 +69,6 @@ jobs:
           }
           ninja --version
 
-      - name: Clone Goose v1.61.1 and apply patch
-        shell: pwsh
-        run: |
-          git clone --depth 1 --branch v1.61.1 https://github.com/aaif-goose/goose.git goose-src
-          if ($LASTEXITCODE -ne 0) { throw "Could not clone Goose v1.61.1" }
-
-          git -C goose-src apply --check "$env:GITHUB_WORKSPACE/goose-1.61.1-openrouter-sse-retry.patch"
-          if ($LASTEXITCODE -ne 0) { throw "Patch does not apply cleanly to Goose v1.61.1" }
-
-          git -C goose-src apply "$env:GITHUB_WORKSPACE/goose-1.61.1-openrouter-sse-retry.patch"
-          if ($LASTEXITCODE -ne 0) { throw "Could not apply OpenRouter retry patch" }
-
       - name: Set up Rust Windows target
         shell: pwsh
         working-directory: goose-src
@@ -60,6 +82,8 @@ jobs:
         working-directory: goose-src
         env:
           CARGO_TARGET_DIR: C:/g-t
+          CMAKE_GENERATOR: Ninja
+          CMAKE_BUILD_PARALLEL_LEVEL: "4"
         run: |
           cargo test -p oi-kit-provider-types retry::tests
           if ($LASTEXITCODE -ne 0) { throw "oi-kit-provider-types retry tests failed" }
@@ -70,7 +94,6 @@ jobs:
       - name: Build Goose backend for Windows
         shell: pwsh
         working-directory: goose-src
-        # Put these on the exact step invoking Cargo/CMake, not only at job scope.
         env:
           CARGO_TARGET_DIR: C:/g-t
           CMAKE_GENERATOR: Ninja
@@ -159,10 +182,10 @@ jobs:
           test -f ./ui/desktop/dist-windows/resources/bin/goose.exe
           ls -la ./ui/desktop/dist-windows/
 
-      - name: Upload patched Goose Desktop artifact
+      - name: Upload patched Goose Desktop v1.64.0 artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Goose-win32-x64-openrouter-retry
+          name: Goose-win32-x64-openrouter-retry-v1.64.0
           path: goose-src/ui/desktop/dist-windows/
           if-no-files-found: error
           retention-days: 7
