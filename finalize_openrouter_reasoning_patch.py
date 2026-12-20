@@ -115,7 +115,7 @@ path.write_text(source, encoding="utf-8")
 path = ROOT / "crates/oi-kit-providers/src/openrouter.rs"
 source = path.read_text(encoding="utf-8")
 
-old_compatibility = '''fn apply_openrouter_compatibility(model_name: &str, payload: &mut Value, messages: &[Message]) {
+old_compatibility = '''fn apply_gemini_compatibility(model_name: &str, payload: &mut Value, messages: &[Message]) {
     if is_gemini_model(model_name) {
         escape_gemini_schema_ref_keys_in_tool_responses(payload);
         openrouter_format::add_reasoning_details_to_request(payload, messages);
@@ -137,6 +137,10 @@ source = replace_once(
     old_compatibility,
     new_compatibility,
     "replay reasoning_details for all OpenRouter model families"
+)
+source = source.replace(
+    "apply_gemini_compatibility",
+    "apply_openrouter_compatibility",
 )
 
 openrouter_test_anchor = '''    #[test]
