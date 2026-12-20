@@ -314,5 +314,38 @@ tests = r'''    #[test]
     async fn stream_retries_rate_limit_sse_before_first_message() {'''
 source = replace_once(source, test_anchor, tests, "OpenRouter regression tests")
 
+# The provider now returns a lazy stream: requests start when it is polled.
+# Drain these legacy request-shape tests before inspecting the mock server.
+def drain_stream_in_test(source: str, function_name: str) -> str:
+    marker = f"    async fn {function_name}() {{"
+    start = source.index(marker)
+    next_test = source.find("\\n    #[tokio::test]", start)
+    if next_test < 0:
+        next_test = source.find("\\n    const MODEL_IN_CATALOG", start)
+    if next_test < 0:
+        raise RuntimeError(f"{function_name}: could not find test boundary")
+    test_source = source[start:next_test]
+    old = """        let _stream = provider
+            .stream(&config, "system", &[Message::user().with_text("hi")], &[])
+            .await
+            .unwrap();"""
+    new = """        let mut stream = provider
+            .stream(&config, "system", &[Message::user().with_text("hi")], &[])
+            .await
+            .unwrap();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }"""
+    test_source = replace_once(test_source, old, new, f"{function_name} lazy stream drain")
+    return source[:start] + test_source + source[next_test:]
+
+source = drain_stream_in_test(
+    source, "stream_downgrades_reasoning_disable_on_mandatory_endpoint"
+)
+source = drain_stream_in_test(
+    source, "stream_does_not_set_transforms_field"
+)
+
+
 path.write_text(source, encoding="utf-8")
 print("OpenRouter retry hotfix applied: Retry-After lower bound + live Desktop progress status.")
