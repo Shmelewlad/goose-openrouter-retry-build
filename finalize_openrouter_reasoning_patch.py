@@ -202,11 +202,12 @@ openrouter_test = r'''    #[test]
     }
 
     #[test]
-    fn metadata_includes_openrouter_parameters_config_key() {'''\nsource = replace_once(
+    fn metadata_includes_openrouter_parameters_config_key() {'''
+source = replace_once(
     source,
     openrouter_test_anchor,
     openrouter_test,
-    "non-Gemini OpenRouter reasoning_details regression test"
+    "cross-model OpenRouter reasoning_details regression test"
 )
 path.write_text(source, encoding="utf-8")
 
